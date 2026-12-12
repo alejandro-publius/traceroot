@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { ApiClient, bearerAuth } from "../client.js";
+import { ApiClient, bearerAuth, dispatch, REGISTRY } from "../index.js";
 import type { RegistryEntry, ToolMethod, ToolPolicy } from "../types.js";
 
 function fakeFetch(status: number, body: unknown) {
@@ -113,6 +113,30 @@ describe("write-capable registry entry types", () => {
 });
 
 describe("ApiClient.request edit methods", () => {
+  it.each([NaN, Infinity, -Infinity])(
+    "rejects %s before it can reset project retention to the plan default",
+    async (days) => {
+      const fetchImpl = fakeFetch(200, {});
+      const client = new ApiClient({ baseUrl: "http://x", headers: {}, fetchImpl });
+      const update = REGISTRY.find((entry) => entry.name === "update_project")!;
+      await expect(
+        dispatch(update, { project_id: "p1", trace_ttl_days: days }, client),
+      ).rejects.toThrow(/non-finite.*trace_ttl_days/i);
+      expect(fetchImpl).not.toHaveBeenCalled();
+    },
+  );
+
+  it("checks nested numbers in a widget's display config before sending the update", async () => {
+    const fetchImpl = fakeFetch(200, {});
+    const client = new ApiClient({ baseUrl: "http://x", headers: {}, fetchImpl });
+    await expect(
+      client.request("patch", "/api/v1/public/widgets/w1", {
+        body: { project_id: "p1", display_config: { range: [0, Infinity] } },
+      }),
+    ).rejects.toThrow(/non-finite/i);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
   it("accepts patch and delete and uppercases them on the wire", async () => {
     for (const method of ["patch", "delete"] as const) {
       const fetchImpl = fakeFetch(200, { data: {} });

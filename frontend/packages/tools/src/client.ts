@@ -81,7 +81,14 @@ export class ApiClient {
         ),
       );
       init.headers = { ...headers, "content-type": "application/json" };
-      init.body = JSON.stringify(opts.body);
+      // JSON.stringify converts NaN and infinities to null. On a PATCH that
+      // can clear a field, e.g. reset trace_ttl_days to the plan default.
+      init.body = JSON.stringify(opts.body, (key, value: unknown) => {
+        if (typeof value === "number" && !Number.isFinite(value)) {
+          throw new Error(`Non-finite number in request body at ${JSON.stringify(key)}`);
+        }
+        return value;
+      });
     }
 
     const fetchImpl = this.options.fetchImpl ?? fetch;
