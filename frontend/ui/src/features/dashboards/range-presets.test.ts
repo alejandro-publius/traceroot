@@ -116,6 +116,11 @@ describe("resolveSiteRange", () => {
     expect(resolveSiteRange("p1")).toEqual(RANGE_PRESETS.find((o) => o.id === "7d"));
   });
 
+  it("keeps the stored preset when the date filter is empty, like the picker", () => {
+    stubUrlAndStorage("?date_filter=", "7d");
+    expect(resolveSiteRange("p1").id).toBe("7d");
+  });
+
   it("clamps a URL-pinned range past the plan's retention, like any other", () => {
     stubUrlAndStorage("?date_filter=90d", null);
     expect(resolveSiteRange("p1", 7).durationMinutes).toBeLessThanOrEqual(7 * 24 * 60);
@@ -146,6 +151,13 @@ describe("resolveSiteWindow", () => {
   it("sends the site's selected preset by id", () => {
     stub("", { id: "7d" });
     expect(resolveSiteWindow("p1")).toEqual({ range: "7d" });
+  });
+
+  it("uses the stored custom window when the date filter has no value", () => {
+    const start = "2026-09-01T00:00:00.000Z";
+    const end = "2026-09-02T00:00:00.000Z";
+    stub("?date_filter", { id: "custom", start, end });
+    expect(resolveSiteWindow("p1")).toEqual({ start_time: start, end_time: end });
   });
 
   it("lets a URL-pinned preset win, like the picker does", () => {

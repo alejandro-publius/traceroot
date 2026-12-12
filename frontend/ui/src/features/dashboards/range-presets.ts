@@ -69,7 +69,8 @@ function readUrlDateFilterId(): string | null {
   try {
     const search = window.location?.search;
     if (!search) return null;
-    return new URLSearchParams(search).get("date_filter");
+    // Match useUrlDateFilter: an empty value leaves the stored selection in effect.
+    return new URLSearchParams(search).get("date_filter") || null;
   } catch {
     // Same swallow as readStoredDateFilter: a hostile or absent location must
     // not take down a card that only wanted to name its window.
