@@ -175,6 +175,42 @@ describe("toMcpTool", () => {
     expect(result.structuredContent).toBeUndefined();
   });
 
+  it("bounds a long API error and reports the size actually sent", async () => {
+    const result = await toMcpTool(listTraces).execute(
+      { project_id: "p" },
+      { client: clientWith(fakeFetch(422, { detail: "x".repeat(DEFAULT_MAX_RESULT_CHARS) })) },
+    );
+    const text = result.content[0]!.text;
+    expect(text.length).toBeLessThanOrEqual(DEFAULT_MAX_RESULT_CHARS);
+    expect(text).toContain("API error 422");
+    expect(text.endsWith("…")).toBe(true);
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toBeUndefined();
+    expect(result.report).toMatchObject({
+      errorKind: "api_error",
+      httpStatus: 422,
+      truncated: true,
+      resultChars: text.length,
+    });
+  });
+
+  it("respects a custom error budget without splitting a surrogate pair", async () => {
+    const prefix = "Error calling list_traces: API error 400: ";
+    const detail = "🚀 invalid";
+    const run = (maxResultChars: number) =>
+      toMcpTool(listTraces).execute(
+        { project_id: "p" },
+        { client: clientWith(fakeFetch(400, { detail })), maxResultChars },
+      );
+    const exact = await run(prefix.length + detail.length);
+    expect(exact.content[0]!.text).toBe(prefix + detail);
+    expect(exact.report.truncated).toBe(false);
+    const cut = await run(prefix.length + 2);
+    expect(cut.content[0]!.text).toBe(prefix + "…");
+    expect(cut.report.resultChars).toBe(prefix.length + 1);
+    expect((await run(1)).content[0]!.text).toBe("…");
+  });
+
   it("classifies a network failure and a timeout", async () => {
     const failing = (error: Error) =>
       new ApiClient({

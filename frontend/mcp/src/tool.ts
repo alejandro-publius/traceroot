@@ -179,7 +179,11 @@ export function toMcpTool(entry: RegistryEntry, options: ToMcpToolOptions = {}):
         return success(fitToBudget(value, maxResultChars, { hint }), redactions);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        return failure(`Error calling ${entry.name}: ${message}`, classify(error, signal));
+        return failure(
+          `Error calling ${entry.name}: ${message}`,
+          classify(error, signal),
+          maxResultChars,
+        );
       }
     },
   };
@@ -210,13 +214,19 @@ function success(fitted: FittedResult, redactions: number): McpToolResult {
 }
 
 function failure(
-  text: string,
+  message: string,
   report: Pick<McpCallReport, "errorKind" | "httpStatus">,
+  limit: number,
 ): McpToolResult {
+  // Errors are plain text. Reserve one character for the ellipsis and don't split a surrogate pair.
+  const truncated = message.length > limit;
+  const text = truncated
+    ? message.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/, "") + "…"
+    : message;
   return {
     content: [{ type: "text", text }],
     isError: true,
-    report: { isError: true, resultChars: text.length, truncated: false, redactions: 0, ...report },
+    report: { isError: true, resultChars: text.length, truncated, redactions: 0, ...report },
   };
 }
 
