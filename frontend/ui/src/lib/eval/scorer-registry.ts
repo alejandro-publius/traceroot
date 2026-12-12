@@ -9,6 +9,7 @@
  * scorer, scoped). It never fabricates fields the SDK didn't report — type,
  * capabilities, prompt, code refs, scope, description and lifecycle are simply absent.
  */
+import type { ComparisonScorerMeta } from "./comparison";
 import { parseScorers } from "./comparison-db";
 
 /** Inferred value type from which value column populated (vs the SDK's *declared* type). */
@@ -155,27 +156,6 @@ function inferValueType(a: Agg): InferredValueType {
   return "unknown";
 }
 
-/** Most-recent declared value_type/direction/threshold per (name, version), from the
- *  ordered run manifests (later runs win). */
-function declaredByKey(runManifests: Array<{ scorers: unknown }>) {
-  const declared = new Map<
-    string,
-    { valueType: string | null; direction: string | null; threshold: number | null }
-  >();
-  for (const run of runManifests) {
-    for (const s of parseScorers(run.scorers)) {
-      if (s.valueType || s.direction || s.threshold !== null) {
-        declared.set(`${s.name}@${s.version}`, {
-          valueType: s.valueType ?? null,
-          direction: s.direction ?? null,
-          threshold: s.threshold ?? null,
-        });
-      }
-    }
-  }
-  return declared;
-}
-
 /** Cheap, non-cryptographic fingerprint of a definition payload — good enough to
  *  detect "two manifests disagree", not to dedupe against an adversary. */
 function hashDefinition(def: ScorerDefinition): string {
@@ -195,26 +175,27 @@ function hashDefinition(def: ScorerDefinition): string {
   return h.toString(36);
 }
 
-/** Latest-reported scorer DEFINITION per (name, version), read from the raw manifest,
- *  plus every distinct definition fingerprint observed under that key. A later run
- *  that reports any definition field wins for the returned definition (definition is
- *  part of identity; changing it should bump the scorer version) — but `hashesByKey`
- *  still records when more than one distinct definition was reported under the same
- *  key, so callers can flag that the pooled aggregates span more than one instrument.
- *  Unknown fields are ignored. */
-function definitionByKey(runManifests: Array<{ scorers: unknown }>): {
-  map: Map<string, ScorerDefinition>;
-  hashesByKey: Map<string, Set<string>>;
-} {
-  const map = new Map<string, ScorerDefinition>();
-  const hashesByKey = new Map<string, Set<string>>();
+interface ManifestMetric {
+  name: string;
+  version: string;
+  semanticKey: string | null;
+  policy: ComparisonScorerMeta | null;
+  definition: (ScorerDefinition & { definitionHash: string }) | null;
+  hashes: Set<string>;
+}
+
+/** Index the latest owner, policy and definition together by emitted metric and
+ *  version. Keep the history of definitions even when the latest owner changes. */
+function manifestMetrics(runManifests: Array<{ scorers: unknown }>): Map<string, ManifestMetric> {
+  const metrics = new Map<string, ManifestMetric>();
   for (const run of runManifests) {
     if (!Array.isArray(run.scorers)) continue;
+    const seenInRun = new Set<string>();
     for (const raw of run.scorers) {
       if (!raw || typeof raw !== "object") continue;
       const o = raw as Record<string, unknown>;
       if (typeof o.name !== "string") continue;
-      const version = typeof o.version === "string" ? o.version : "";
+      const semanticKey = typeof o.key === "string" && o.key ? o.key : o.name;
       const def = emptyDefinition();
       let any = false;
       if (o.scorer_type === "llm_judge" || o.scorer_type === "code") {
@@ -267,34 +248,35 @@ function definitionByKey(runManifests: Array<{ scorers: unknown }>): {
         def.sourceCode = o.source;
         any = true;
       }
-      if (any) {
-        const key = `${o.name}@${version}`;
-        map.set(key, def);
-        let hashes = hashesByKey.get(key);
-        if (!hashes) {
-          hashes = new Set();
-          hashesByKey.set(key, hashes);
-        }
-        hashes.add(hashDefinition(def));
+      // Scores and policies use emitted metric names. Parse one definition at a
+      // time to retain its owner, sharing one fingerprint across all its metrics.
+      const definition = any ? { ...def, definitionHash: hashDefinition(def) } : null;
+      for (const metric of parseScorers([o])) {
+        const { name, version } = metric;
+        const key = `${name}@${version}`;
+        const previous = metrics.get(key);
+        const hashes = previous?.hashes ?? new Set<string>();
+        if (definition) hashes.add(definition.definitionHash);
+
+        // Only the same owner can fill gaps in a sparse update. Multiple owners
+        // in one run leave no unambiguous definition or policy for this score.
+        const sameOwner = previous?.semanticKey === semanticKey ? previous : undefined;
+        const hasPolicy = metric.valueType || metric.direction || metric.threshold != null;
+        const policy = hasPolicy ? metric : (sameOwner?.policy ?? null);
+        const ambiguous = seenInRun.has(key);
+        seenInRun.add(key);
+        metrics.set(key, {
+          name,
+          version,
+          semanticKey: ambiguous ? null : semanticKey,
+          policy: ambiguous ? null : policy,
+          definition: ambiguous ? null : (definition ?? sameOwner?.definition ?? null),
+          hashes,
+        });
       }
     }
   }
-  return { map, hashesByKey };
-}
-
-/** Every (name, version) pair any run manifest referenced, regardless of whether it
- *  carried rich fields — used to seed a catalog row for a scorer that has been
- *  declared but never yet scored (or a version whose first result hasn't landed). */
-function allManifestKeys(
-  runManifests: Array<{ scorers: unknown }>,
-): Map<string, { name: string; version: string }> {
-  const keys = new Map<string, { name: string; version: string }>();
-  for (const run of runManifests) {
-    for (const s of parseScorers(run.scorers)) {
-      keys.set(`${s.name}@${s.version}`, { name: s.name, version: s.version });
-    }
-  }
-  return keys;
+  return metrics;
 }
 
 /**
@@ -306,25 +288,7 @@ export function aggregateScorers(
   scores: RawScore[],
   runManifests: Array<{ scorers: unknown }>,
 ): ScorerRow[] {
-  const declared = declaredByKey(runManifests);
-  const { map: definitions, hashesByKey } = definitionByKey(runManifests);
-  // The manifest's stable semantic key per (name, version), defaulting to the name when the
-  // SDK omitted it. Exposed on every row so the UI can group cross-language implementations
-  // (same key) without the platform merging away their distinct name/language provenance.
-  const semanticKeyByRow = new Map<string, string>();
-  for (const run of runManifests) {
-    if (!Array.isArray(run.scorers)) continue;
-    for (const raw of run.scorers) {
-      if (!raw || typeof raw !== "object") continue;
-      const o = raw as Record<string, unknown>;
-      if (typeof o.name !== "string") continue;
-      const version = typeof o.version === "string" ? o.version : "";
-      semanticKeyByRow.set(
-        `${o.name}@${version}`,
-        typeof o.key === "string" && o.key ? o.key : o.name,
-      );
-    }
-  }
+  const declared = manifestMetrics(runManifests);
   const byKey = new Map<string, Agg>();
 
   for (const s of scores) {
@@ -366,14 +330,15 @@ export function aggregateScorers(
   // Seed a zero-count row for every (name, version) a manifest declared but that
   // never produced a Score row — a version declared and not yet scored (or whose
   // first result hasn't landed) should still resolve.
-  for (const [key, { name, version }] of allManifestKeys(runManifests)) {
+  for (const [key, { name, version }] of declared) {
     if (!byKey.has(key)) byKey.set(key, newAgg(name, version));
   }
 
   return [...byKey.values()]
     .map((a): ScorerRow => {
       const key = `${a.name}@${a.version}`;
-      const meta = declared.get(key) ?? null;
+      const metric = declared.get(key);
+      const meta = metric?.policy;
       const numeric =
         a.numCount > 0
           ? { mean: a.numSum / a.numCount, min: a.numMin, max: a.numMax, count: a.numCount }
@@ -390,15 +355,14 @@ export function aggregateScorers(
           .sort((x, y) => y.count - x.count)
           .slice(0, 8);
       }
-      const definition = definitions.get(key) ?? null;
-      const hashes = hashesByKey.get(key);
+      const definition = metric?.definition;
       return {
         ...(definition ?? emptyDefinition()),
         name: a.name,
         version: a.version,
         // Semantic identity from the manifest (key ?? name); a score-only metric row that
         // no manifest declared keeps its own name as the key.
-        key: semanticKeyByRow.get(key) ?? a.name,
+        key: metric?.semanticKey ?? a.name,
         // Rows that actually produced a value — an all-errored scorer reports 0,
         // never `total`, so it doesn't read as having "scored" anything.
         scoreCount: a.total - a.errored,
@@ -411,8 +375,8 @@ export function aggregateScorers(
         numeric,
         passRate: a.passedTotal > 0 ? a.passedTrue / a.passedTotal : null,
         distribution,
-        definitionHash: definition ? hashDefinition(definition) : null,
-        distinctDefinitions: hashes?.size ?? 0,
+        definitionHash: definition?.definitionHash ?? null,
+        distinctDefinitions: metric?.hashes.size ?? 0,
         runCount: a.runIds.size,
         evaluationCount: a.evaluationIds.size,
         lastUsed: a.lastUsed > 0 ? new Date(a.lastUsed).toISOString() : null,

@@ -221,6 +221,135 @@ describe("aggregateScorers", () => {
 });
 
 describe("aggregateScorers — definition folding", () => {
+  it("attaches the judge to each emitted metric while keeping their policies and scores separate", () => {
+    const judge = {
+      name: "grade",
+      version: "v2",
+      key: "answer-quality",
+      scorer_type: "llm_judge",
+      model: "judge-model",
+      messages: [{ role: "system", content: "Grade the answer" }],
+      emitted_metrics: [
+        { name: "quality", direction: "higher_is_better", threshold: 0.8 },
+        { name: "errors", direction: "lower_is_better", threshold: 0 },
+      ],
+    };
+    const rows = aggregateScorers(
+      [score({ scorerName: "quality", scorerVersion: "v2", numericValue: 0.9 })],
+      [{ scorers: [judge] }],
+    );
+
+    expect(rows.map((r) => r.name)).toEqual(["errors", "quality"]);
+    for (const row of rows) {
+      expect(row).toMatchObject({
+        key: judge.key,
+        model: judge.model,
+        messages: judge.messages,
+        distinctDefinitions: 1,
+      });
+    }
+    expect(rows[0]).toMatchObject({ direction: "lower_is_better", threshold: 0, scoreCount: 0 });
+    expect(rows[1]).toMatchObject({ direction: "higher_is_better", threshold: 0.8, scoreCount: 1 });
+  });
+
+  it("tracks revisions by emitted metric and version without relabelling a namesake score", () => {
+    const run = (version: string, source: string) => ({
+      scorers: [{ name: "grade", version, source, emitted_metrics: [{ name: "quality" }] }],
+    });
+    const rows = aggregateScorers(
+      [score({ scorerName: "grade", scorerVersion: "v1", numericValue: 1 })],
+      [run("v1", "first"), run("v1", "second"), run("v2", "other")],
+    );
+
+    expect(rows[0]).toMatchObject({ name: "grade", sourceCode: null, distinctDefinitions: 0 });
+    expect(rows[1]).toMatchObject({
+      name: "quality",
+      key: "grade",
+      version: "v1",
+      sourceCode: "second",
+      distinctDefinitions: 2,
+    });
+    expect(rows[2]).toMatchObject({ version: "v2", sourceCode: "other", distinctDefinitions: 1 });
+  });
+
+  const prior = {
+    name: "quality",
+    version: "v1",
+    direction: "higher_is_better",
+    threshold: 0.8,
+    source: "old code",
+  };
+
+  it("keeps sparse updates within one owner and clears stale policy and code on a change", () => {
+    const current = {
+      name: "grade",
+      version: "v1",
+      key: "new",
+      emitted_metrics: [{ name: "quality" }],
+    };
+    const older = { scorers: [prior] };
+    const [retained] = aggregateScorers(
+      [],
+      [older, { scorers: [{ name: "quality", version: "v1" }] }],
+    );
+    expect(retained).toMatchObject({ threshold: 0.8, sourceCode: "old code" });
+    const [changed] = aggregateScorers([], [older, { scorers: [current] }]);
+    expect(changed).toMatchObject({
+      key: "new",
+      sourceCode: null,
+      definitionHash: null,
+      direction: null,
+      threshold: null,
+    });
+  });
+
+  it("keeps both unscored versions of a metric in one run regardless of declaration order", () => {
+    const next = {
+      name: "grade",
+      version: "v2",
+      model: "judge",
+      emitted_metrics: [{ name: "quality", threshold: 0.4 }],
+    };
+    for (const scorers of [
+      [prior, next],
+      [next, prior],
+    ]) {
+      expect(aggregateScorers([], [{ scorers }])).toMatchObject([
+        { name: "quality", version: "v1", threshold: 0.8, sourceCode: "old code" },
+        { name: "quality", version: "v2", threshold: 0.4, model: "judge" },
+      ]);
+    }
+  });
+
+  it("clears prior policy and ownership when two definitions conflict in the newest run", () => {
+    const a = {
+      name: "a",
+      version: "v1",
+      model: "a",
+      emitted_metrics: [{ name: "quality", threshold: 0.3 }],
+    };
+    const b = {
+      ...a,
+      name: "b",
+      model: "b",
+      emitted_metrics: [{ name: "quality", threshold: 0.7 }],
+    };
+    for (const scorers of [
+      [a, b],
+      [b, a],
+    ]) {
+      const [row] = aggregateScorers([], [{ scorers: [prior] }, { scorers }]);
+      expect(row).toMatchObject({
+        key: "quality",
+        model: null,
+        definitionHash: null,
+        distinctDefinitions: 3,
+        direction: null,
+        threshold: null,
+      });
+    }
+  });
+
   it("uses the latest run's definition, not the first (definition is part of identity)", () => {
     const rows = aggregateScorers(
       [score({ scorerName: "judge", scorerVersion: "unversioned", numericValue: 1 })],
