@@ -392,8 +392,10 @@ def _remove_path(path: Path) -> None:
 
 def _kill_tmux_session(session_name: str) -> None:
     try:
+        # Without an exact target, tmux can match "traceroot-prod" by prefix
+        # when dev-reset runs with no "traceroot" session.
         _run(
-            ["tmux", "-L", "development", "kill-session", "-t", session_name],
+            ["tmux", "-L", "development", "kill-session", "-t", f"={session_name}"],
             check=False,
             capture_output=True,
         )
